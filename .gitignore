@@ -1,0 +1,15 @@
+# UE generated
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Packaged/
+Logs/
+*.sln
+*.code-workspace
+.vscode/
+.idea/
+# never commit engine files or tokens
+.env
+*.token
+.ci/

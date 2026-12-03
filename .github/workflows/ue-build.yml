@@ -1,0 +1,226 @@
+# Build, cook and package the Unreal Engine project in this repo on a FREE
+# GitHub-hosted runner, using Epic's official dev-slim container from GHCR.
+#
+# Hard requirements (see README.md):
+#   * The repository must be PUBLIC. Public-repo ubuntu runners have ~92-95 GB
+#     free disk (4 vCPU / 16 GB RAM); private-repo runners have ~14 GB (≈50 GB
+#     max after cleanup), which cannot hold the ~57 GB extracted engine image.
+#   * Secret EPIC_GHCR_TOKEN: a classic PAT with read:packages, created on the
+#     GitHub account that is linked to an Epic account and has joined the
+#     @EpicGames org.
+#   * Never commit engine files, never push the engine image anywhere, and never
+#     add pull_request_target triggers (secrets must not reach fork code).
+
+name: UE build
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: "Client config"
+        type: choice
+        options: [Development, Shipping, DebugGame]
+        default: Development
+      ue_tag:
+        description: "Epic image tag (ghcr.io/epicgames/unreal-engine:<tag>)"
+        type: string
+        default: dev-slim-5.8.4
+      map:
+        description: "Map to cook"
+        type: string
+        default: /Engine/Maps/Entry
+      release:
+        description: "Also publish a GitHub Release with the packaged build"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "Source/**"
+      - "Config/**"
+      - "Content/**"
+      - "Plugins/**"
+      - "*.uproject"
+      - ".github/workflows/ue-build.yml"
+      - "scripts/**"
+
+concurrency:
+  group: ue-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # only needed for the optional release step
+
+env:
+  UE_IMAGE: ghcr.io/epicgames/unreal-engine
+  UE_TAG: ${{ inputs.ue_tag || 'dev-slim-5.8.4' }}
+  UE_CONFIG: ${{ inputs.config || 'Development' }}
+  UE_MAP: ${{ inputs.map || '/Engine/Maps/Entry' }}
+  MIN_FREE_GB: "75"
+
+jobs:
+  linux:
+    # Pinned to 24.04: Docker there uses the classic overlay2 store. On 26.04
+    # the containerd store keeps each layer twice (compressed + unpacked),
+    # which would push the ~24 GB + ~57 GB image past the disk.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340   # job hard limit on GitHub-hosted runners is 6 h
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Preflight - repo visibility and secret
+        env:
+          HAS_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN != '' }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" = "true" ]; then
+            echo "::error title=Private repo::Private-repo runners have ~14 GB disk (≈50 GB max after cleanup); the UE image needs ~57 GB extracted. Make the repo public or use a self-hosted / larger runner."
+            exit 1
+          fi
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error title=Missing secret::Add repository secret EPIC_GHCR_TOKEN (classic PAT, scope read:packages, from the GitHub account linked to Epic)."
+            exit 1
+          fi
+
+      - name: Preflight - can this token read Epic's image? (fails in seconds, not hours)
+        env:
+          GHCR_USER: ${{ vars.EPIC_GHCR_USER || github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          resp=$(curl -s -u "${GHCR_USER}:${GHCR_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:epicgames/unreal-engine:pull")
+          tok=$(printf '%s' "$resp" | jq -r '.token // empty')
+          if [ -z "$tok" ]; then
+            echo "::error title=GHCR auth failed::ghcr.io refused the token for user ${GHCR_USER}. Check the PAT is classic with read:packages and belongs to that account."
+            exit 1
+          fi
+          echo "::add-mask::$tok"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I \
+            -H "Authorization: Bearer $tok" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json" \
+            "https://ghcr.io/v2/epicgames/unreal-engine/manifests/${UE_TAG}")
+          case "$code" in
+            200) echo "OK: ${UE_IMAGE}:${UE_TAG} is readable." ;;
+            404) echo "::error title=Tag not found::${UE_TAG} does not exist (or is hidden). Run scripts/ci.sh tags locally to list tags."; exit 1 ;;
+            401|403) echo "::error title=No access to EpicGames packages::HTTP $code. The account ${GHCR_USER} must be linked to an Epic account AND have accepted the @EpicGames org invite (https://www.unrealengine.com/en-US/ue-on-github)."; exit 1 ;;
+            *) echo "::error::Unexpected HTTP $code from ghcr.io"; exit 1 ;;
+          esac
+
+      - name: Free disk space (fast set, ~26 GB in ~1-2 min)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android /usr/share/swift /usr/local/share/powershell
+          docker image prune --all --force >/dev/null
+          sudo docker builder prune --all --force >/dev/null || true
+          df -h /
+
+      - name: Ensure classic Docker image store (avoid double-stored layers)
+        run: |
+          drv=$(docker info -f '{{.Driver}}')
+          echo "storage driver: $drv"
+          if [ "$drv" != "overlay2" ]; then
+            echo '{"features":{"containerd-snapshotter":false}}' | sudo tee /etc/docker/daemon.json
+            sudo systemctl restart docker
+            docker info -f '{{.Driver}}'
+          fi
+
+      - name: Check free disk
+        run: |
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "free: ${free_gb} GB (need >= ${MIN_FREE_GB})"
+          if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+            echo "::error title=Not enough disk::${free_gb} GB free, need ${MIN_FREE_GB} GB for the engine image plus build output."
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        env:
+          GHCR_USER: ${{ vars.EPIC_GHCR_USER || github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Pull engine image (~24 GB compressed, ~57 GB on disk)
+        run: |
+          start=$(date +%s)
+          for i in 1 2 3; do
+            if docker pull --quiet "${UE_IMAGE}:${UE_TAG}"; then break; fi
+            echo "pull failed (attempt $i), retrying in 30 s"; sleep 30
+            [ "$i" = 3 ] && exit 1
+          done
+          echo "pull took $(( $(date +%s) - start )) s"
+          docker image ls "${UE_IMAGE}"
+          df -h /
+
+      - name: Restore project caches (Intermediate, DDC)
+        uses: actions/cache@v4
+        with:
+          path: |
+            Intermediate
+            DerivedDataCache
+          key: ue-${{ env.UE_TAG }}-${{ env.UE_CONFIG }}-${{ hashFiles('Source/**', 'Config/**', '*.uproject') }}
+          restore-keys: |
+            ue-${{ env.UE_TAG }}-${{ env.UE_CONFIG }}-
+            ue-${{ env.UE_TAG }}-
+
+      - name: Build, cook, stage, package (RunUAT BuildCookRun)
+        id: uat
+        run: |
+          mkdir -p Logs Packaged DerivedDataCache
+          # The image runs as user ue4 (uid 1000); the runner checkout is uid 1001.
+          sudo chmod -R a+rwX "$GITHUB_WORKSPACE"
+          set +e
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/project" -w /project \
+            -e UE_CONFIG -e UE_MAP \
+            -e uebp_LogFolder=/project/Logs \
+            -e UE-LocalDataCachePath=/project/DerivedDataCache \
+            "${UE_IMAGE}:${UE_TAG}" \
+            bash /project/scripts/build-in-container.sh
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+          df -h /
+          exit $rc
+
+      - name: Summarise errors
+        if: always()
+        run: |
+          bash scripts/extract-errors.sh Logs > Logs/errors.md || true
+          cat Logs/errors.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ue-logs
+          path: Logs/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload packaged build
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-linux-${{ env.UE_CONFIG }}
+          path: Packaged/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish release
+        if: success() && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
+          tar -C Packaged -czf "game-linux-${UE_CONFIG}.tar.gz" .
+          gh release create "$tag" "game-linux-${UE_CONFIG}.tar.gz" \
+            --title "Linux ${UE_CONFIG} build ${GITHUB_RUN_NUMBER}" \
+            --notes "Built from ${GITHUB_SHA} with ${UE_IMAGE}:${UE_TAG}. Unpack and run the .sh launcher on a Linux x86_64 machine with Vulkan."
+
+      - name: Docker logout
+        if: always()
+        run: docker logout ghcr.io || true

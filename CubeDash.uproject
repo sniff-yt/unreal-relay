@@ -1,0 +1,13 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "",
+	"Description": "Cube Dash - a tiny code-only UE sample built by GitHub Actions",
+	"Modules": [
+		{
+			"Name": "CubeDash",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}
